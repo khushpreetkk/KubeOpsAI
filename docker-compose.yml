@@ -1,0 +1,215 @@
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15-alpine
+    container_name: kubeopsai-postgres
+    environment:
+      POSTGRES_DB: kubeopsai
+      POSTGRES_USER: kubeopsai
+      POSTGRES_PASSWORD: kubeopsai_dev_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kubeopsai"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - kubeopsai-network
+
+  # Redis Cache
+  redis:
+    image: redis:7-alpine
+    container_name: kubeopsai-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - kubeopsai-network
+
+  # RabbitMQ Message Broker
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: kubeopsai-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: kubeopsai
+      RABBITMQ_DEFAULT_PASS: kubeopsai_dev_password
+    ports:
+      - "5672:5672"   # AMQP
+      - "15672:15672" # Management UI
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - kubeopsai-network
+
+  # MinIO Object Storage
+  minio:
+    image: minio/minio:latest
+    container_name: kubeopsai-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: kubeopsai
+      MINIO_ROOT_PASSWORD: kubeopsai_dev_password
+    ports:
+      - "9000:9000"   # API
+      - "9001:9001"   # Console
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - kubeopsai-network
+
+  # Ollama (Local LLM)
+  ollama:
+    image: ollama/ollama:latest
+    container_name: kubeopsai-ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    networks:
+      - kubeopsai-network
+
+  # Incident Detector Service
+  incident-detector:
+    build:
+      context: ./apps/incident-detector
+      dockerfile: Dockerfile
+    container_name: kubeopsai-incident-detector
+    environment:
+      DATABASE_URL: postgresql://kubeopsai:kubeopsai_dev_password@postgres:5432/kubeopsai
+      REDIS_URL: redis://redis:6379
+      RABBITMQ_URL: amqp://kubeopsai:kubeopsai_dev_password@rabbitmq:5672
+      LOG_LEVEL: DEBUG
+    ports:
+      - "8001:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    volumes:
+      - ./apps/incident-detector:/app
+    networks:
+      - kubeopsai-network
+    restart: unless-stopped
+
+  # AI Analyzer Service
+  ai-analyzer:
+    build:
+      context: ./apps/ai-analyzer
+      dockerfile: Dockerfile
+    container_name: kubeopsai-ai-analyzer
+    environment:
+      DATABASE_URL: postgresql://kubeopsai:kubeopsai_dev_password@postgres:5432/kubeopsai
+      REDIS_URL: redis://redis:6379
+      RABBITMQ_URL: amqp://kubeopsai:kubeopsai_dev_password@rabbitmq:5672
+      OLLAMA_URL: http://ollama:11434
+      LOG_LEVEL: DEBUG
+    ports:
+      - "8002:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      ollama:
+        condition: service_started
+    volumes:
+      - ./apps/ai-analyzer:/app
+    networks:
+      - kubeopsai-network
+    restart: unless-stopped
+
+  # Remediation Executor Service
+  remediation-executor:
+    build:
+      context: ./apps/remediation-executor
+      dockerfile: Dockerfile
+    container_name: kubeopsai-remediation-executor
+    environment:
+      DATABASE_URL: postgresql://kubeopsai:kubeopsai_dev_password@postgres:5432/kubeopsai
+      REDIS_URL: redis://redis:6379
+      RABBITMQ_URL: amqp://kubeopsai:kubeopsai_dev_password@rabbitmq:5672
+      LOG_LEVEL: DEBUG
+    ports:
+      - "8003:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    volumes:
+      - ./apps/remediation-executor:/app
+      - /var/run/docker.sock:/var/run/docker.sock  # For local Docker access
+    networks:
+      - kubeopsai-network
+    restart: unless-stopped
+
+  # API Gateway
+  api-gateway:
+    build:
+      context: ./apps/api-gateway
+      dockerfile: Dockerfile
+    container_name: kubeopsai-api-gateway
+    environment:
+      DATABASE_URL: postgresql://kubeopsai:kubeopsai_dev_password@postgres:5432/kubeopsai
+      REDIS_URL: redis://redis:6379
+      INCIDENT_DETECTOR_URL: http://incident-detector:8000
+      AI_ANALYZER_URL: http://ai-analyzer:8000
+      REMEDIATION_EXECUTOR_URL: http://remediation-executor:8000
+      LOG_LEVEL: DEBUG
+    ports:
+      - "8000:8000"
+    depends_on:
+      - incident-detector
+      - ai-analyzer
+      - remediation-executor
+    volumes:
+      - ./apps/api-gateway:/app
+    networks:
+      - kubeopsai-network
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  rabbitmq_data:
+    driver: local
+  minio_data:
+    driver: local
+  ollama_data:
+    driver: local
+
+networks:
+  kubeopsai-network:
+    driver: bridge
+
+# Made with Bob
